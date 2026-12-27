@@ -1,0 +1,137 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cpu-llm-guardrail
+  labels:
+    app: cpu-llm-guardrail
+spec:
+  selector:
+    matchLabels:
+      app: cpu-llm-guardrail
+  template:
+    metadata:
+      labels:
+        app: cpu-llm-guardrail
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: guardrail
+          image: cpu-llm-guardrail:dev
+          ports:
+            - containerPort: 8081
+          env:
+            - name: GUARDRAIL_OFFLINE
+              value: "true"
+            - name: GUARDRAIL_SEMANTIC_MODE
+              value: "onnx"
+            - name: GUARDRAIL_MODEL_DIR
+              value: "/models"
+            - name: GUARDRAIL_INTRA_THREADS
+              value: "2"
+            - name: GUARDRAIL_POOL_WORKERS
+              value: "4"
+            - name: GUARDRAIL_MAX_CONCURRENCY
+              value: "8"
+            - name: GUARDRAIL_SEMANTIC_TIMEOUT_MS
+              value: "240"
+          resources:
+            requests:
+              cpu: "4"
+              memory: "3Gi"
+            limits:
+              cpu: "8"
+              memory: "6Gi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: models
+              mountPath: /models
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          startupProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 10
+            periodSeconds: 10
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: cpu-llm-guardrail-models
+            readOnly: true
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cpu-llm-guardrail
+spec:
+  selector:
+    app: cpu-llm-guardrail
+  ports:
+    - name: http
+      port: 8081
+      targetPort: 8081
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: cpu-llm-guardrail
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: cpu-llm-guardrail
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: cpu-llm-guardrail
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: cpu-llm-guardrail
+  minReplicas: 2
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 65
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cpu-llm-guardrail-airgap
+spec:
+  podSelector:
+    matchLabels:
+      app: cpu-llm-guardrail
+  policyTypes:
+    - Egress
+  egress: []

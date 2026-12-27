@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cpu-llm-guardrail"
+version = "0.1.0"
+description = "Standalone, stateless, pure-CPU, model-independent LLM guardrail engine and HTTP service"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "google-re2>=1.1.20240702",
+    "pyahocorasick>=2.1.0",
+    "pydantic>=2.9.0",
+    "httpx==0.28.1",
+]
+
+[project.optional-dependencies]
+onnx = [
+    "onnxruntime==1.21.1",
+    "tokenizers==0.23.3",
+    "numpy>=1.26.0",
+    "huggingface-hub==2.8.0",
+]
+service = [
+    "fastapi==0.115.6",
+    "uvicorn[standard]==0.32.1",
+    "prometheus-client==0.21.1",
+    "onnxruntime==1.21.1",
+    "tokenizers==0.23.3",
+    "numpy>=1.26.0",
+    "huggingface-hub==2.8.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-q"

@@ -1,0 +1,74 @@
+IMAGE ?= cpu-llm-guardrail:dev
+TEST_IMAGE ?= cpu-llm-guardrail-tests:dev
+MODEL_DIR ?= $(PWD)/.cache/guardrail-models
+PORT ?= 8081
+
+.PHONY: help build test preload run-mock bench check
+
+help:
+	@echo "cpu-llm-guardrail — standalone CPU LLM guardrail engine"
+	@echo "  make build     Build stateless service image ($(IMAGE))"
+	@echo "  make test      Run containerized unit & API tests (mock semantic mode)"
+	@echo "  make preload   Preload offline Apache-2.0 ONNX models to MODEL_DIR"
+	@echo "  make run-mock  Run service locally on :$(PORT) in mock mode"
+	@echo "  make bench     Run offline real-CPU 78-case + ReDoS + latency + concurrency benchmark"
+	@echo "  make check     Check Python syntax across src/, tests/, tools/"
+
+build:
+	@docker build -q -t $(IMAGE) .
+
+test:
+	@docker build -q -f Dockerfile.test -t $(TEST_IMAGE) .
+	@docker run --rm $(TEST_IMAGE)
+
+preload: build
+	@mkdir -p $(MODEL_DIR)
+	@docker run --rm \
+		--user $$(id -u):$$(id -g) \
+		-v $(MODEL_DIR):/models \
+		-e HOME=/tmp \
+		-e GUARDRAIL_MODEL_DIR=/models \
+		-e HF_HOME=/models \
+		$(IMAGE) python -m guardrail_service.preload_models
+
+run-mock: build
+	@docker run --rm -p $(PORT):8081 \
+		-e GUARDRAIL_SEMANTIC_MODE=mock \
+		$(IMAGE)
+
+bench: build
+	@test -d "$(MODEL_DIR)" || (echo "MODEL_DIR missing: $(MODEL_DIR) — run make preload or pass MODEL_DIR=..." && exit 1)
+	@docker build -q -f Dockerfile.test -t $(TEST_IMAGE) .
+	@mkdir -p artifacts
+	@docker network inspect guardrail-offline >/dev/null 2>&1 || docker network create --internal guardrail-offline >/dev/null
+	@docker rm -f guardrail-bench-svc >/dev/null 2>&1 || true
+	@docker run -d --name guardrail-bench-svc \
+		--network guardrail-offline \
+		--read-only --tmpfs /tmp \
+		--cpus=8 --memory=6g \
+		-e GUARDRAIL_OFFLINE=true \
+		-e GUARDRAIL_SEMANTIC_MODE=onnx \
+		-e GUARDRAIL_MODEL_DIR=/models \
+		-e GUARDRAIL_INTRA_THREADS=2 \
+		-e GUARDRAIL_POOL_WORKERS=4 \
+		-e GUARDRAIL_MAX_CONCURRENCY=8 \
+		-v $(MODEL_DIR):/models:ro \
+		$(IMAGE) >/dev/null
+	@set -e; \
+	trap 'docker rm -f guardrail-bench-svc >/dev/null 2>&1 || true' EXIT; \
+	printf "waiting for offline guardrail /readyz"; \
+	for i in $$(seq 1 60); do \
+		docker run --rm --network guardrail-offline $(TEST_IMAGE) \
+			python -c "import httpx,sys; sys.exit(0 if httpx.get('http://guardrail-bench-svc:8081/readyz', timeout=2).status_code==200 else 1)" \
+			>/dev/null 2>&1 && break; \
+		printf "."; sleep 1; \
+	done; echo; \
+	docker run --rm --network guardrail-offline \
+		-e GUARDRAIL_URL=http://guardrail-bench-svc:8081 \
+		-e BENCH_REPORT=/app/artifacts/guardrail-cpu-bench.json \
+		-v $(PWD)/artifacts:/app/artifacts \
+		$(TEST_IMAGE) python /app/tools/bench_cpu.py
+
+check:
+	@docker build -q -f Dockerfile.test -t $(TEST_IMAGE) .
+	@docker run --rm $(TEST_IMAGE) python -m compileall -q src tests tools
