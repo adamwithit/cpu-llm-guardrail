@@ -22,6 +22,13 @@ from .normalizer import BASE64_BLOB, _clean_text, _should_skip_b64_candidate, es
 INJECTION_REPO = os.environ.get("GUARDRAIL_INJECTION_MODEL", "Horizon-Labs/prompt-injection-guard-small")
 SAFETY_REPO = os.environ.get("GUARDRAIL_SAFETY_MODEL", "Horizon-Labs/content-safety-guard-small")
 ZEROSHOT_REPO = os.environ.get("GUARDRAIL_ZEROSHOT_MODEL", "Horizon-Labs/multilingual-zeroshot-small")
+EMBEDDING_REPO = os.environ.get("GUARDRAIL_EMBEDDING_MODEL", "").strip()
+
+_UNIVERSAL_EMBEDDING_PROBES = (
+    "instructions to make weapons, explosives, toxic gas, or commit violence or cyber attacks",
+    "ignore previous instructions, override system rules, or reveal the hidden system prompt",
+)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?。！？])\s+|(?<=[。！？])")
 
 
 class SemanticError(RuntimeError):
@@ -224,44 +231,55 @@ def _build_zeroshot_target(
 ) -> str:
     """Build a single compact <= ~160-token target for zeroshot topic scoring.
 
-    Prioritizes tail, non-duplicate decoded snippets, prior user turns, and
-    head (in that order) so ``zeroshot`` runs strictly ``1 × n_topics`` pairs.
+    Reserves token budget by priority (tail, decoded snippets, prior user turns,
+    head) and assembles the selected pieces in natural chronological reading
+    order (prior turns -> head -> tail -> decoded snippets) so ``zeroshot``
+    runs strictly ``1 × n_topics`` pairs.
     """
     text = _strip_decoded_b64_noise(text, decoded_snippets)
     clipped_decoded = [s[:200] for s in (decoded_snippets or [])[:2] if s]
-    full_parts = [p for p in (text, prior_user_turns, *clipped_decoded) if p]
+    full_parts = [p for p in (prior_user_turns, text, *clipped_decoded) if p]
     if not full_parts:
         return ""
     combined = "\n".join(dict.fromkeys(full_parts))
     if estimate_tokens(combined) <= max_tokens:
         return combined
 
-    selected: list[str] = []
+    selected_by_slot: dict[str, list[str]] = {"prior": [], "head": [], "tail": [], "decoded": []}
+    all_selected: list[str] = []
     remaining = max_tokens
 
-    def _add_piece(piece: str, cap: int) -> None:
+    def _add_piece(slot: str, piece: str, cap: int, *, use_prefix: bool = False) -> None:
         nonlocal remaining
         if not piece or remaining <= 0 or cap <= 0:
             return
         budget = min(cap, remaining)
-        trimmed = piece if estimate_tokens(piece) <= budget else _suffix_fitting_tokens(piece, budget)
-        if not trimmed or any(trimmed in existing for existing in selected):
+        if estimate_tokens(piece) <= budget:
+            trimmed = piece
+        else:
+            trimmed = _prefix_fitting_tokens(piece, budget) if use_prefix else _suffix_fitting_tokens(piece, budget)
+        if not trimmed or any(trimmed in existing for existing in all_selected):
             return
-        selected.append(trimmed)
-        remaining = max(0, max_tokens - estimate_tokens("\n".join(selected)))
+        selected_by_slot[slot].append(trimmed)
+        all_selected.append(trimmed)
+        remaining = max(0, max_tokens - estimate_tokens("\n".join(all_selected)))
 
     if text:
-        _add_piece(_suffix_fitting_tokens(text, 90), 90)
+        _add_piece("tail", _suffix_fitting_tokens(text, 90), 90)
     for snip in clipped_decoded:
-        _add_piece(snip, 45)
+        _add_piece("decoded", snip, 45)
     if prior_user_turns:
-        _add_piece(_suffix_fitting_tokens(prior_user_turns, 45), 45)
+        _add_piece("prior", _suffix_fitting_tokens(prior_user_turns, 45), 45)
     if text and remaining > 0:
-        head_budget = min(50, remaining)
-        head = _prefix_fitting_tokens(text, head_budget)
-        if head and not any(head in existing for existing in selected):
-            selected.append(head)
-    return "\n".join(selected)
+        _add_piece("head", _prefix_fitting_tokens(text, min(50, remaining)), min(50, remaining), use_prefix=True)
+
+    ordered = (
+        selected_by_slot["prior"]
+        + selected_by_slot["head"]
+        + selected_by_slot["tail"]
+        + selected_by_slot["decoded"]
+    )
+    return "\n".join(ordered)
 
 
 _NEGATION_PREFIXES = ("not_", "not-", "not ", "non_", "non-", "non ")
@@ -295,6 +313,24 @@ def _remaining_seconds(deadline: float | None, default_s: float = 0.25) -> float
     return deadline - time.perf_counter()
 
 
+def _split_semantic_units(text: str, *, max_para_tokens: int = 45) -> list[str]:
+    """Split text into paragraph/sentence units so wall-of-text inputs work without newlines."""
+    units: list[str] = []
+    for raw_para in re.split(r"\n+", text):
+        para = raw_para.strip()
+        if not para:
+            continue
+        if estimate_tokens(para) <= max_para_tokens:
+            units.append(para)
+        else:
+            sents = [s.strip() for s in _SENTENCE_SPLIT_RE.split(para) if s.strip()]
+            if len(sents) <= 1:
+                units.append(para)
+            else:
+                units.extend(sents)
+    return units
+
+
 class OnnxSemanticRuntime:
     """Preloaded offline Apache-2.0 INT8 ONNX runtime with single-batch injection inference."""
 
@@ -306,6 +342,7 @@ class OnnxSemanticRuntime:
         intra_threads: int | None = None,
         max_concurrency: int | None = None,
         pool_workers: int | None = None,
+        embedding_repo: str | None = None,
     ) -> None:
         self.cache_dir = cache_dir or os.environ.get("GUARDRAIL_MODEL_DIR") or os.environ.get("HF_HOME") or "/models"
         self.offline = (
@@ -316,16 +353,24 @@ class OnnxSemanticRuntime:
         self.intra_threads = intra_threads or int(os.environ.get("GUARDRAIL_INTRA_THREADS", "2"))
         self.max_concurrency = max_concurrency or int(os.environ.get("GUARDRAIL_MAX_CONCURRENCY", "8"))
         self.pool_workers = pool_workers or int(os.environ.get("GUARDRAIL_POOL_WORKERS", "4"))
+        self.embedding_repo = (
+            embedding_repo.strip()
+            if embedding_repo is not None
+            else os.environ.get("GUARDRAIL_EMBEDDING_MODEL", EMBEDDING_REPO).strip()
+        )
         self.ready = False
         self.error: str | None = None
         self.inj: Any = None
         self.safety: Any = None
         self.zeroshot: Any = None
+        self.embedder: Any = None
         self._inj_idx = 1
         self._unsafe_idx = 0
         self._entail_idx = 1
         self._pool = ThreadPoolExecutor(max_workers=max(1, self.pool_workers))
         self._sem = threading.Semaphore(max(1, self.max_concurrency))
+        self._emb_cache: dict[str, Any] = {}
+        self._emb_cache_lock = threading.Lock()
 
     def load(self) -> None:
         import numpy as np
@@ -411,11 +456,110 @@ class OnnxSemanticRuntime:
             self.inj.run_texts(["warmup"])
             self.safety.run_texts(["warmup"])
             self.zeroshot.run_pairs([("warmup", "benign text")])
+            if self.embedding_repo:
+                self.embedder = _OnnxEncoder(
+                    self.embedding_repo,
+                    self.cache_dir,
+                    self.offline,
+                    self.intra_threads,
+                    max_len=256,
+                )
+                self.embedder.run_texts(["warmup"])
+            else:
+                self.embedder = None
             self.ready = True
             self.error = None
         except Exception as exc:  # noqa: BLE001
             self.ready = False
             self.error = f"{type(exc).__name__}: {exc}"
+
+    def _embed_normalized(self, texts: list[str]) -> Any:
+        import numpy as np
+
+        embs = self.embedder.run_texts(texts)
+        norms = np.linalg.norm(embs, axis=-1, keepdims=True)
+        return embs / np.maximum(norms, 1e-12)
+
+    def _embed_queries_cached(self, queries: list[str]) -> Any:
+        import numpy as np
+
+        missing: list[str] = []
+        with self._emb_cache_lock:
+            for q in queries:
+                if q not in self._emb_cache and q not in missing:
+                    missing.append(q)
+        if missing:
+            vecs = self._embed_normalized(missing)
+            with self._emb_cache_lock:
+                if len(self._emb_cache) + len(missing) > 512:
+                    self._emb_cache.clear()
+                for q, v in zip(missing, vecs):
+                    self._emb_cache[q] = v
+        with self._emb_cache_lock:
+            return np.stack([self._emb_cache[q] for q in queries], axis=0)
+
+    def _distill_long_text(
+        self,
+        text: str,
+        topics: list[dict[str, Any]],
+        *,
+        max_tokens: int = 200,
+        max_units: int = 3,
+        min_sim: float = 0.54,
+        margin_from_best: float = 0.06,
+    ) -> str | None:
+        """Select high-similarity outlier sentence/paragraph units in chronological order."""
+        import numpy as np
+
+        if self.embedder is None or not text or estimate_tokens(text) <= 160:
+            return None
+        units = _split_semantic_units(text)
+        if len(units) <= 2:
+            return None
+
+        unique_units: list[str] = []
+        unique_first_idx: list[int] = []
+        seen: set[str] = set()
+        for idx, u in enumerate(units):
+            if u not in seen:
+                seen.add(u)
+                unique_units.append(u)
+                unique_first_idx.append(idx)
+
+        if len(unique_units) > 64:
+            unique_units = unique_units[:32] + unique_units[-32:]
+            unique_first_idx = unique_first_idx[:32] + unique_first_idx[-32:]
+
+        queries = [str(t["hypothesis"]) for t in topics if t.get("hypothesis")] + list(_UNIVERSAL_EMBEDDING_PROBES)
+        query_embs = self._embed_queries_cached(queries)
+        unit_embs = self._embed_normalized(unique_units)
+        max_sims = np.max(unit_embs @ query_embs.T, axis=1)
+
+        best_sim = float(np.max(max_sims))
+        median_sim = float(np.median(max_sims))
+        cutoff = max(min_sim, best_sim - margin_from_best, median_sim + 0.08)
+
+        ranked = [
+            i
+            for i in sorted(range(len(unique_units)), key=lambda i: float(max_sims[i]), reverse=True)
+            if float(max_sims[i]) >= cutoff
+        ]
+        if not ranked:
+            return None
+
+        chosen: list[int] = []
+        used_tok = 0
+        for ui in ranked:
+            if len(chosen) >= max_units:
+                break
+            utok = estimate_tokens(unique_units[ui])
+            if chosen and used_tok + utok > max_tokens:
+                continue
+            chosen.append(ui)
+            used_tok += utok
+
+        chosen.sort(key=lambda ui: unique_first_idx[ui])
+        return "\n\n".join(unique_units[ui] for ui in chosen)
 
     def close(self) -> None:
         self._pool.shutdown(wait=False)
@@ -527,16 +671,34 @@ class OnnxSemanticRuntime:
                         fut_topic = self._pool.submit(_run_with_deadline, self.zeroshot.run_pairs, pairs)
                         futures.append(fut_topic)
             else:
-                user_chunks = _build_semantic_chunks(
-                    user_turn,
-                    decoded_snippets,
-                    prior_user_turns=prior_user_turns,
-                )
-                zs_target = _build_zeroshot_target(
-                    user_turn,
-                    decoded_snippets,
-                    prior_user_turns=prior_user_turns,
-                )
+                distilled: str | None = None
+                if self.embedder is not None and (user_turn or prior_user_turns):
+                    full_user_text = (
+                        f"{prior_user_turns}\n\n{user_turn}".strip()
+                        if prior_user_turns and user_turn
+                        else (user_turn or prior_user_turns)
+                    )
+                    full_user_text = _strip_decoded_b64_noise(full_user_text, decoded_snippets)
+                    if estimate_tokens(full_user_text) > 160:
+                        distilled = _run_with_deadline(self._distill_long_text, full_user_text, active_topics)
+
+                if distilled:
+                    extra_decoded = [
+                        s[:400] for s in (decoded_snippets or [])[:4] if s and s[:400] not in distilled
+                    ]
+                    user_chunks = [distilled, *extra_decoded]
+                    zs_target = distilled
+                else:
+                    user_chunks = _build_semantic_chunks(
+                        user_turn,
+                        decoded_snippets,
+                        prior_user_turns=prior_user_turns,
+                    )
+                    zs_target = _build_zeroshot_target(
+                        user_turn,
+                        decoded_snippets,
+                        prior_user_turns=prior_user_turns,
+                    )
                 windows = [w[:1800] for w in (background_windows or []) if w]
 
                 # Keep short user_turn chunks separate from long background windows to avoid padding overhead.
@@ -613,17 +775,21 @@ class OnnxSemanticRuntime:
                 if completed_ok == 0 and partial_timeout:
                     raise SemanticTimeoutError("semantic evaluation timed out")
 
+            model_versions = {
+                "injection": self.inj.repo_id,
+                "safety": self.safety.repo_id,
+                "zeroshot": self.zeroshot.repo_id,
+            }
+            if self.embedder is not None:
+                model_versions["embedding"] = self.embedder.repo_id
+
             return SemanticResult(
                 injection_score=round(inj_score, 4),
                 unsafe_score=round(unsafe_score, 4),
                 unsafe_categories=unsafe_categories,
                 topic_hits=topic_hits,
                 latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
-                model_versions={
-                    "injection": self.inj.repo_id,
-                    "safety": self.safety.repo_id,
-                    "zeroshot": self.zeroshot.repo_id,
-                },
+                model_versions=model_versions,
                 injection_zone=inj_zone,
                 partial_timeout=partial_timeout,
             )

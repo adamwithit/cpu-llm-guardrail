@@ -7,9 +7,9 @@ from pathlib import Path
 
 from huggingface_hub import hf_hub_download
 
-from guardrail_core.semantic import INJECTION_REPO, SAFETY_REPO, ZEROSHOT_REPO
+from guardrail_core.semantic import EMBEDDING_REPO, INJECTION_REPO, SAFETY_REPO, ZEROSHOT_REPO
 
-MODELS = (INJECTION_REPO, SAFETY_REPO, ZEROSHOT_REPO)
+MODELS = tuple(m for m in (INJECTION_REPO, SAFETY_REPO, ZEROSHOT_REPO, EMBEDDING_REPO) if m)
 FILES = (
     "onnx/model_quantized.onnx",
     "tokenizer.json",
