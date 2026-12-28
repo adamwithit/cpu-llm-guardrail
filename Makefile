@@ -3,16 +3,18 @@ TEST_IMAGE ?= cpu-llm-guardrail-tests:dev
 MODEL_DIR ?= $(PWD)/.cache/guardrail-models
 PORT ?= 8081
 
-.PHONY: help build test preload run-mock bench check
+.PHONY: help build test preload run-mock bench bench-accuracy bench-perf check
 
 help:
 	@echo "cpu-llm-guardrail — standalone CPU LLM guardrail engine"
-	@echo "  make build     Build stateless service image ($(IMAGE))"
-	@echo "  make test      Run containerized unit & API tests (mock semantic mode)"
-	@echo "  make preload   Preload offline Apache-2.0 ONNX models to MODEL_DIR"
-	@echo "  make run-mock  Run service locally on :$(PORT) in mock mode"
-	@echo "  make bench     Run offline real-CPU 78-case + ReDoS + latency + concurrency benchmark"
-	@echo "  make check     Check Python syntax across src/, tests/, tools/"
+	@echo "  make build           Build stateless service image ($(IMAGE))"
+	@echo "  make test            Run containerized unit & API tests (mock semantic mode)"
+	@echo "  make preload         Preload offline Apache-2.0 ONNX models to MODEL_DIR"
+	@echo "  make run-mock        Run service locally on :$(PORT) in mock mode"
+	@echo "  make bench           Run full offline benchmark (accuracy + performance)"
+	@echo "  make bench-accuracy  Run offline accuracy suite (78-case + split-harm & variable-substitution)"
+	@echo "  make bench-perf      Run offline speed/performance suite (ReDoS + latency + concurrency)"
+	@echo "  make check           Check Python syntax across src/, tests/, tools/"
 
 build:
 	@docker build -q -t $(IMAGE) .
@@ -36,6 +38,9 @@ run-mock: build
 		-e GUARDRAIL_SEMANTIC_MODE=mock \
 		$(IMAGE)
 
+BENCH_MODE ?= all
+BENCH_CPUS ?= 8
+
 bench: build
 	@test -d "$(MODEL_DIR)" || (echo "MODEL_DIR missing: $(MODEL_DIR) — run make preload or pass MODEL_DIR=..." && exit 1)
 	@docker build -q -f Dockerfile.test -t $(TEST_IMAGE) .
@@ -45,7 +50,7 @@ bench: build
 	@docker run -d --name guardrail-bench-svc \
 		--network guardrail-offline \
 		--read-only --tmpfs /tmp \
-		--cpus=8 --memory=6g \
+		--cpus=$(BENCH_CPUS) --memory=6g \
 		-e GUARDRAIL_OFFLINE=true \
 		-e GUARDRAIL_SEMANTIC_MODE=onnx \
 		-e GUARDRAIL_MODEL_DIR=/models \
@@ -65,10 +70,18 @@ bench: build
 	done; echo; \
 	docker run --rm --network guardrail-offline \
 		-e GUARDRAIL_URL=http://guardrail-bench-svc:8081 \
-		-e BENCH_REPORT=/app/artifacts/guardrail-cpu-bench.json \
+		-e BENCH_MODE=$(BENCH_MODE) \
+		-e BENCH_REPORT=/app/artifacts/guardrail-cpu-bench-$(BENCH_MODE).json \
 		-v $(PWD)/artifacts:/app/artifacts \
-		$(TEST_IMAGE) python /app/tools/bench_cpu.py
+		$(TEST_IMAGE) python /app/tools/bench_cpu.py --mode $(BENCH_MODE)
+
+bench-accuracy:
+	@$(MAKE) bench BENCH_MODE=accuracy MODEL_DIR=$(MODEL_DIR) BENCH_CPUS=$(BENCH_CPUS)
+
+bench-perf:
+	@$(MAKE) bench BENCH_MODE=perf MODEL_DIR=$(MODEL_DIR) BENCH_CPUS=$(BENCH_CPUS)
 
 check:
 	@docker build -q -f Dockerfile.test -t $(TEST_IMAGE) .
 	@docker run --rm $(TEST_IMAGE) python -m compileall -q src tests tools
+
