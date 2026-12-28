@@ -20,6 +20,8 @@ make bench MODEL_DIR=./models     # Offline 78-case + ReDoS + latency + concurre
 make run-mock                     # Start HTTP service on :8081 in deterministic mock mode
 ```
 
+> **Note**: ONNX model weights are not included in this repository (`models/` is gitignored). Downloading the models via `make preload MODEL_DIR=./models` is required before running `make bench` or starting the service in `onnx` mode (`GUARDRAIL_OFFLINE=true`).
+
 ## Python Library Usage
 
 ```sh
